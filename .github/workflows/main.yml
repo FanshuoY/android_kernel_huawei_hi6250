@@ -1,0 +1,174 @@
+name: Build Phenix Kernel (Hi6250)
+
+on:
+  workflow_dispatch:
+    inputs:
+      make_release:
+        description: 'Publish as official GitHub Release'
+        required: false
+        type: boolean
+        default: false
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+    paths-ignore:
+      - 'README.md'
+      - 'AGENTS.md'
+      - 'docs/**'
+      - '*.md'
+      - 'LICENSE'
+      - '.gitignore'
+
+jobs:
+  build:
+    name: Compile KernelSU v3.4.2 (Hi6250)
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout Kernel Source
+        uses: actions/checkout@v7
+
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl flex \
+            libelf-dev libssl-dev libncurses5-dev libncurses5 \
+            python-is-python3 python3 xz-utils zip unzip
+
+      - name: Cache ARM GCC Toolchain
+        id: cache-toolchain
+        uses: actions/cache@v6
+        with:
+          path: gcc-arm-8.3-2019.03-x86_64-aarch64-linux-gnu
+          key: ${{ runner.os }}-gcc-8.3-toolchain
+
+      - name: Download ARM GCC 8.3 Toolchain
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: |
+          wget -q "https://developer.arm.com/-/media/Files/downloads/gnu-a/8.3-2019.03/binrel/gcc-arm-8.3-2019.03-x86_64-aarch64-linux-gnu.tar.xz"
+          tar -xf gcc-arm-8.3-2019.03-x86_64-aarch64-linux-gnu.tar.xz
+          rm -f gcc-arm-8.3-2019.03-x86_64-aarch64-linux-gnu.tar.xz
+
+      - name: Setup ccache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ccache
+          key: ${{ runner.os }}-ccache-${{ hashFiles('arch/arm64/configs/phenix_defconfig') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-ccache-${{ hashFiles('arch/arm64/configs/phenix_defconfig') }}-
+            ${{ runner.os }}-ccache-
+
+      - name: Set Build Date Tag
+        id: meta
+        run: |
+          DATE_TAG=$(date +%d%m%y)
+          echo "DATE_TAG=${DATE_TAG}" >> $GITHUB_ENV
+          echo "date_tag=${DATE_TAG}" >> $GITHUB_OUTPUT
+
+      - name: Compile Kernel
+        env:
+          CCACHE_DIR: /home/runner/.cache/ccache
+          CCACHE_MAXSIZE: 2G
+        run: |
+          export PATH="$(pwd)/gcc-arm-8.3-2019.03-x86_64-aarch64-linux-gnu/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          make O=out phenix_defconfig
+          make O=out CC="ccache aarch64-linux-gnu-gcc" KCFLAGS=-w -j$(nproc --all)
+          ccache -s
+
+      - name: Pack Flashable Images & Package Release
+        run: |
+          mkdir -p release_package dist
+          KIRIN_OFFSETS="--base 0x00478000 --kernel_offset 0x00008000 --ramdisk_offset 0x0ff88000 --second_offset 0x00e88000 --tags_offset 0x07988000 --header_version 0"
+          CMDLINE_COMMON="loglevel=4 coherent_pool=512K page_tracker=on slub_min_objects=12 unmovable_isolate1=2:192M,3:224M,4:256M printktimer=0xfff0a000,0x534,0x538 buildvariant=user"
+
+          # 1. Permissive Image (Recommended for Treble GSIs) - 14 MB
+          python3 tools/mkbootimg --kernel out/arch/arm64/boot/Image.gz \
+            $KIRIN_OFFSETS \
+            --cmdline "$CMDLINE_COMMON androidboot.selinux=permissive" \
+            --output "release_package/Phenix_KSU-permissive-${{ env.DATE_TAG }}.img"
+
+          # 2. Enforcing Image - 14 MB
+          python3 tools/mkbootimg --kernel out/arch/arm64/boot/Image.gz \
+            $KIRIN_OFFSETS \
+            --cmdline "$CMDLINE_COMMON androidboot.selinux=enforcing" \
+            --output "release_package/Phenix_KSU-enforcing-${{ env.DATE_TAG }}.img"
+
+          # 3. KernelSU-Next v3.4.2 Manager APK - 10 MB
+          curl -sSL "https://github.com/KernelSU-Next/KernelSU-Next/releases/download/v3.4.2/KernelSU_Next_v3.4.2_33355-release.apk" -o "release_package/KernelSU_Next_v3.4.2_33355.apk"
+
+          # 4. AnyKernel3 Recovery Flashable Zip (~15 MB)
+          git clone --depth 1 -q https://github.com/osm0sis/AnyKernel3.git anykernel3
+          rm -rf anykernel3/.git anykernel3/README.md
+          cp tools/anykernel3/anykernel.sh anykernel3/anykernel.sh
+          cp out/arch/arm64/boot/Image.gz anykernel3/Image.gz
+          cd anykernel3
+          zip -9 -q -r "../release_package/Phenix_KSU-v3.4.2-${{ env.DATE_TAG }}-AnyKernel3.zip" * -x "*.git*" "README.md" "*placeholder"
+          cd ..
+
+          # 5. Flasher Scripts & SHA256 Checksums
+          cp tools/flasher/flash.bat tools/flasher/flash.sh release_package/
+          cd release_package
+          sha256sum Phenix_KSU-*.img KernelSU_Next_*.apk flash.* Phenix_KSU-*-AnyKernel3.zip > SHA256SUMS.txt
+
+          # 6. Pack single lightweight release zip
+          zip -9 -r "../dist/Phenix_KSU-v3.4.2-${{ env.DATE_TAG }}.zip" .
+          cd ..
+
+      - name: Upload Flashable ZIP (Lightweight ~25MB)
+        uses: actions/upload-artifact@v7
+        with:
+          name: Phenix_KSU-v3.4.2-${{ env.DATE_TAG }}-FullPackage
+          path: dist/*.zip
+          retention-days: 14
+
+      - name: Upload Standalone Kernel Permissive (~14MB)
+        uses: actions/upload-artifact@v7
+        with:
+          name: Phenix_KSU-permissive-${{ env.DATE_TAG }}
+          path: release_package/Phenix_KSU-permissive-*.img
+          retention-days: 14
+
+      - name: Upload AnyKernel3 Flashable ZIP (~15MB)
+        uses: actions/upload-artifact@v7
+        with:
+          name: Phenix_KSU-v3.4.2-${{ env.DATE_TAG }}-AnyKernel3
+          path: release_package/*-AnyKernel3.zip
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.make_release == true)
+        with:
+          files: |
+            release_package/Phenix_KSU-permissive-*.img
+            release_package/Phenix_KSU-enforcing-*.img
+            release_package/KernelSU_Next_*.apk
+            release_package/*.zip
+            release_package/flash.*
+            release_package/SHA256SUMS.txt
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v3.4.2-{0}', env.DATE_TAG) }}
+          name: "KernelSU-Next v3.4.2 (Hi6250) - ${{ env.DATE_TAG }}"
+          generate_release_notes: true
+          body: |
+            ## Phenix Kernel with KernelSU-Next v3.4.2 (UAPI 5) for HiSilicon Kirin 659
+
+            - **Kernel Version:** `Linux 4.9.337-Phenix`
+            - **KernelSU-Next:** `v3.4.2` (Version Code `33355`, UAPI `5`)
+            - **Hook Mode:** `Manual` (LSM-based, 100% Huawei Kirin compatible)
+            - **Metamodule:** Verified with **Hybrid Mount** (OverlayFS) and **BreZygisk**
+            - **SELinux:** Includes both `permissive` and `enforcing` boot images.
+
+            ### Flashing Instructions:
+            1. Reboot device into Fastboot Mode (`Volume Down` + connect USB).
+            2. Run: `fastboot flash kernel Phenix_KSU-permissive-${{ env.DATE_TAG }}.img`
+            3. Run: `fastboot reboot`
+
+            *Created by Antigravity & Q.S@RDOR*
