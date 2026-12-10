@@ -1,6 +1,9 @@
 name: Build Phenix Kernel with SukiSU Nova (Hi6250)
 
 on:
+  push:
+    branches:
+      - sukisu-experiment
   workflow_dispatch:
     inputs:
       make_release:
