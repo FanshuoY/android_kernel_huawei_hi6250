@@ -73,6 +73,16 @@ jobs:
 
           python3 - <<'PY'
           from pathlib import Path
+          p = Path('KernelSU/kernel/selinux/sepolicy.c')
+          s = p.read_text()
+          s = s.replace('db->type_attr_map_array', 'db->type_attr_map')
+          s = s.replace('ebitmap_init(&db->type_attr_map[value - 1]);',
+                        'ebitmap_init(&db->type_attr_map[value - 1], false);')
+          p.write_text(s)
+          PY
+
+          python3 - <<'PY'
+          from pathlib import Path
           p = Path('fs/exec.c')
           s = p.read_text()
           if 'ksu_handle_execveat' not in s:
@@ -93,17 +103,8 @@ jobs:
           cat >> arch/arm64/configs/phenix_defconfig <<'EOF'
           CONFIG_KSU=y
           CONFIG_KSU_LSM_SECURITY_HOOKS=y
-          CONFIG_KSU_SUSFS=y
-          CONFIG_KSU_SUSFS_INLINE_HOOK=y
-          CONFIG_KSU_SUSFS_SUS_PATH=y
-          CONFIG_KSU_SUSFS_SUS_MOUNT=y
-          CONFIG_KSU_SUSFS_SUS_KSTAT=y
-          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
-          CONFIG_KSU_SUSFS_ENABLE_LOG=y
-          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
-          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
-          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
           CONFIG_KSU_SHELL_HAS_SU_ALWAYS=y
+          # CONFIG_KSU_SUSFS is not set
           # CONFIG_KSU_KPROBES_HOOK is not set
           # CONFIG_KSU_MANUAL_HOOK is not set
           EOF
