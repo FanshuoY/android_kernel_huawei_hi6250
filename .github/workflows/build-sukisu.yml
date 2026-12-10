@@ -1,0 +1,196 @@
+name: Build Phenix Kernel with SukiSU Nova (Hi6250)
+
+on:
+  workflow_dispatch:
+    inputs:
+      make_release:
+        description: 'Publish as GitHub Release'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    name: Compile SukiSU Nova (Hi6250)
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout Kernel Source
+        uses: actions/checkout@v7
+
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl flex \
+            libelf-dev libssl-dev libncurses5-dev libncurses5 \
+            python-is-python3 python3 xz-utils zip unzip
+
+      - name: Cache ARM GCC Toolchain
+        id: cache-toolchain
+        uses: actions/cache@v6
+        with:
+          path: gcc-arm-8.3-2019.03-x86_64-aarch64-linux-gnu
+          key: ${{ runner.os }}-gcc-8.3-toolchain
+
+      - name: Download ARM GCC 8.3 Toolchain
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: |
+          wget -q "https://developer.arm.com/-/media/Files/downloads/gnu-a/8.3-2019.03/binrel/gcc-arm-8.3-2019.03-x86_64-aarch64-linux-gnu.tar.xz"
+          tar -xf gcc-arm-8.3-2019.03-x86_64-aarch64-linux-gnu.tar.xz
+          rm -f gcc-arm-8.3-2019.03-x86_64-aarch64-linux-gnu.tar.xz
+
+      - name: Setup ccache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ccache
+          key: ${{ runner.os }}-ccache-sukisu-${{ hashFiles('arch/arm64/configs/phenix_defconfig') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-ccache-sukisu-${{ hashFiles('arch/arm64/configs/phenix_defconfig') }}-
+            ${{ runner.os }}-ccache-
+
+      - name: Set Build Date Tag
+        id: meta
+        run: |
+          DATE_TAG=$(date +%d%m%y)
+          echo "DATE_TAG=${DATE_TAG}" >> $GITHUB_ENV
+          echo "date_tag=${DATE_TAG}" >> $GITHUB_OUTPUT
+
+      - name: Integrate SukiSU Nova
+        run: |
+          set -euo pipefail
+          rm -rf drivers/kernelsu KernelSU
+          git clone --depth 1 --branch builtin-new https://github.com/SukiSU-Nova/SukiSU-Nova.git KernelSU
+          ln -s ../KernelSU/kernel drivers/kernelsu
+          test -f drivers/kernelsu/Kconfig
+          grep -q 'obj-$(CONFIG_KSU) += kernelsu/' drivers/Makefile || echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+          grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig || sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('fs/exec.c')
+          s = p.read_text()
+          if 'ksu_handle_execveat' not in s:
+              marker = 'static int do_execveat_common(int fd, struct filename *filename,\n'
+              if marker not in s:
+                  raise SystemExit('do_execveat_common marker not found')
+              extern = '#ifdef CONFIG_KSU\nextern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);\n#endif\n\n'
+              s = s.replace(marker, extern + marker, 1)
+              old = '\tif (IS_ERR(filename))\n\t\treturn PTR_ERR(filename);\n'
+              new = old + '\n#ifdef CONFIG_KSU\n\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n#endif\n'
+              if old not in s:
+                  raise SystemExit('IS_ERR(filename) marker not found')
+              s = s.replace(old, new, 1)
+              p.write_text(s)
+          PY
+
+          sed -i '/^CONFIG_KSU/d; /^# CONFIG_KSU/d' arch/arm64/configs/phenix_defconfig
+          cat >> arch/arm64/configs/phenix_defconfig <<'EOF'
+          CONFIG_KSU=y
+          CONFIG_KSU_LSM_SECURITY_HOOKS=y
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_INLINE_HOOK=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CONFIG_KSU_SHELL_HAS_SU_ALWAYS=y
+          # CONFIG_KSU_KPROBES_HOOK is not set
+          # CONFIG_KSU_MANUAL_HOOK is not set
+          EOF
+
+      - name: Compile Kernel
+        env:
+          CCACHE_DIR: /home/runner/.cache/ccache
+          CCACHE_MAXSIZE: 2G
+        run: |
+          export PATH="$(pwd)/gcc-arm-8.3-2019.03-x86_64-aarch64-linux-gnu/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          make O=out phenix_defconfig
+          make O=out CC="ccache aarch64-linux-gnu-gcc" KCFLAGS=-w -j$(nproc --all)
+          ccache -s
+          grep -E 'SukiSU|KSU_VERSION|CONFIG_KSU' out/.config | head -40 || true
+
+      - name: Pack Flashable Images & Package
+        run: |
+          mkdir -p release_package dist
+          KIRIN_OFFSETS="--base 0x00478000 --kernel_offset 0x00008000 --ramdisk_offset 0x0ff88000 --second_offset 0x00e88000 --tags_offset 0x07988000 --header_version 0"
+          CMDLINE_COMMON="loglevel=4 coherent_pool=512K page_tracker=on slub_min_objects=12 unmovable_isolate1=2:192M,3:224M,4:256M printktimer=0xfff0a000,0x534,0x538 buildvariant=user"
+
+          python3 tools/mkbootimg --kernel out/arch/arm64/boot/Image.gz \
+            $KIRIN_OFFSETS \
+            --cmdline "$CMDLINE_COMMON androidboot.selinux=permissive" \
+            --output "release_package/Phenix_SukiSU-permissive-${{ env.DATE_TAG }}.img"
+
+          python3 tools/mkbootimg --kernel out/arch/arm64/boot/Image.gz \
+            $KIRIN_OFFSETS \
+            --cmdline "$CMDLINE_COMMON androidboot.selinux=enforcing" \
+            --output "release_package/Phenix_SukiSU-enforcing-${{ env.DATE_TAG }}.img"
+
+          curl -sSL "https://github.com/SukiSU-Nova/SukiSU-Nova/releases/download/v3.0.0/SukiSU_Nova_v3.0.0_35000-arm64-v8a-release.apk" \
+            -o "release_package/SukiSU_Nova_v3.0.0_35000-arm64-v8a.apk"
+
+          git clone --depth 1 -q https://github.com/osm0sis/AnyKernel3.git anykernel3
+          rm -rf anykernel3/.git anykernel3/README.md
+          cp tools/anykernel3/anykernel.sh anykernel3/anykernel.sh
+          cp out/arch/arm64/boot/Image.gz anykernel3/Image.gz
+          cd anykernel3
+          zip -9 -q -r "../release_package/Phenix_SukiSU-v3.0.0-${{ env.DATE_TAG }}-AnyKernel3.zip" * -x "*.git*" "README.md" "*placeholder"
+          cd ..
+
+          cp tools/flasher/flash.bat tools/flasher/flash.sh release_package/
+          cd release_package
+          sha256sum Phenix_SukiSU-*.img SukiSU_Nova_*.apk flash.* Phenix_SukiSU-*-AnyKernel3.zip > SHA256SUMS.txt
+          zip -9 -r "../dist/Phenix_SukiSU-v3.0.0-${{ env.DATE_TAG }}.zip" .
+          cd ..
+
+      - name: Upload Full Package
+        uses: actions/upload-artifact@v7
+        with:
+          name: Phenix_SukiSU-v3.0.0-${{ env.DATE_TAG }}-FullPackage
+          path: dist/*.zip
+          retention-days: 14
+
+      - name: Upload Standalone Permissive Image
+        uses: actions/upload-artifact@v7
+        with:
+          name: Phenix_SukiSU-permissive-${{ env.DATE_TAG }}
+          path: release_package/Phenix_SukiSU-permissive-*.img
+          retention-days: 14
+
+      - name: Upload AnyKernel3 ZIP
+        uses: actions/upload-artifact@v7
+        with:
+          name: Phenix_SukiSU-v3.0.0-${{ env.DATE_TAG }}-AnyKernel3
+          path: release_package/*-AnyKernel3.zip
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        if: github.event_name == 'workflow_dispatch' && inputs.make_release == true
+        with:
+          files: |
+            release_package/Phenix_SukiSU-permissive-*.img
+            release_package/Phenix_SukiSU-enforcing-*.img
+            release_package/SukiSU_Nova_*.apk
+            release_package/*.zip
+            release_package/flash.*
+            release_package/SHA256SUMS.txt
+          tag_name: ${{ format('sukisu-v3.0.0-{0}', env.DATE_TAG) }}
+          name: "SukiSU Nova v3.0.0 (Hi6250) - ${{ env.DATE_TAG }}"
+          generate_release_notes: true
+          body: |
+            ## Phenix Kernel with SukiSU Nova for HiSilicon Kirin 659
+
+            - **Kernel Version:** `Linux 4.9.337-Phenix`
+            - **Root:** SukiSU Nova (builtin-new)
+            - **SELinux:** permissive and enforcing boot images
+            - **Manager:** SukiSU Nova v3.0.0 APK included
