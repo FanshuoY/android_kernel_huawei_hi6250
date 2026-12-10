@@ -222,4 +222,3 @@ obj-$(CONFIG_OASES) += oases/
 
 
 
-obj-$(CONFIG_KSU) += kernelsu/

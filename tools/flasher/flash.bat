@@ -1,77 +1,77 @@
 @echo off
 setlocal enabledelayedexpansion
-title Kirin 659 Kernel Flasher (Phenix_KSU)
+title Kirin 659 Kernel Flasher (Phenix SukiSU)
 
 echo ====================================================
-echo  HiSilicon Kirin 659 Fastboot Kernel Flasher
+echo  HiSilicon Kirin 659 SukiSU Fastboot Flasher
 echo ====================================================
 
-:: 1. Check fastboot availability
 where fastboot >nul 2>nul
 if %errorlevel% neq 0 (
-    echo [!] Error: fastboot is not recognized as an internal or external command.
-    echo     Please install Android Platform Tools and add to PATH.
+    echo [!] Error: fastboot is not recognized.
+    echo     Install Android Platform Tools and add them to PATH.
     pause
     exit /b 1
 )
 
-:: 2. Check device
-echo [*] Checking for device in Fastboot Mode...
+echo [*] Checking for a device in Fastboot Mode...
 for /f "tokens=1" %%d in ('fastboot devices 2^>nul') do (
-    set DEVICE=%%d
+    set "DEVICE=%%d"
     goto :device_found
 )
-
-echo [!] No device detected in Fastboot Mode!
-echo     1. Power off device completely.
-echo     2. Hold Volume Down and connect USB cable.
-echo     3. Confirm FASTBOOT ^& RESCUE MODE screen is visible.
+echo [!] No device detected in Fastboot Mode.
+echo     1. Power off the device completely.
+echo     2. Hold Volume Down and connect the USB cable.
+echo     3. Confirm FASTBOOT ^& RESCUE MODE is visible.
 pause
 exit /b 1
 
 :device_found
-echo [+] Detected Fastboot Device: %DEVICE%
+echo [+] Detected device: %DEVICE%
 
-:: 3. Find kernel image
-set TARGET_IMG=
-for %%f in (Phenix_KSU-permissive-*.img) do (
-    set TARGET_IMG=%%f
-    goto :image_found
+:: Prefer enforcing; drag an image onto this .bat or pass its path to override.
+set "TARGET_IMG=%~1"
+if not defined TARGET_IMG (
+    for %%f in (
+        Phenix_SukiSU-enforcing-*.img
+        ..\..\out_images\Phenix_SukiSU-enforcing-*.img
+        Phenix_SukiSU-permissive-*.img
+        ..\..\out_images\Phenix_SukiSU-permissive-*.img
+    ) do (
+        if not defined TARGET_IMG set "TARGET_IMG=%%~f"
+    )
 )
-for %%f in (..\..\out_images\Phenix_KSU-permissive-*.img) do (
-    set TARGET_IMG=%%f
-    goto :image_found
-)
-
-echo [!] Error: Phenix_KSU-permissive-*.img not found!
-pause
-exit /b 1
-
-:image_found
-echo [*] Target Image: %TARGET_IMG%
-echo [!] Target Partition: kernel (HiSilicon Kirin 659 mandate)
-echo.
-set /p CONFIRM="Proceed with flashing to 'kernel' partition? (Y/N): "
-if /i not "%CONFIRM%"=="Y" (
-    echo Flashing cancelled by user.
-    pause
-    exit /b 0
-)
-
-echo [*] Flashing %TARGET_IMG% to kernel partition...
-fastboot flash kernel "%TARGET_IMG%"
-if %errorlevel% neq 0 (
-    echo [!] Flashing failed! Check cable connection.
+if not defined TARGET_IMG (
+    echo [!] Error: no Phenix_SukiSU image found.
+    echo     Put the image beside this script, or pass its path:
+    echo     flash.bat path\to\Phenix_SukiSU-enforcing-*.img
     pause
     exit /b 1
 )
 
-echo [+] Flashing complete!
-set /p REBOOT_CONF="Reboot system now? (Y/N): "
-if /i "%REBOOT_CONF%"=="Y" (
-    echo [*] Rebooting device...
-    fastboot reboot
+echo [*] Target image: %TARGET_IMG%
+echo [!] Target partition: kernel (never boot on Kirin 659)
+echo.
+set /p CONFIRM="Proceed with flashing to 'kernel'? (Y/N): "
+if /i not "%CONFIRM%"=="Y" (
+    echo Flashing cancelled.
+    pause
+    exit /b 0
 )
 
-echo [+] Operation finished.
+echo [*] Flashing to kernel partition...
+fastboot flash kernel "%TARGET_IMG%"
+if %errorlevel% neq 0 (
+    echo [!] Flashing failed. Check the USB connection.
+    pause
+    exit /b 1
+)
+
+echo [+] Flashing complete.
+set /p REBOOT_CONF="Reboot system now? (Y/N): "
+if /i "%REBOOT_CONF%"=="Y" (
+    echo [*] Rebooting...
+    fastboot reboot
+)
+echo [+] Done.
 pause

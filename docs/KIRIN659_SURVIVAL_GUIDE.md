@@ -1,5 +1,5 @@
 # HiSilicon Kirin 659 (Hi6250) Master Architecture & Engineering Guide
-### Unified Hardware Runbook, KernelSU-Next v3.4.2 Integration, Telemetry Stripping, and AI Agent Invariants
+### Unified Hardware Runbook, SukiSU Nova Integration, Telemetry Stripping, and AI Agent Invariants
 
 > **Architected and Engineered by Q.S@RDOR & Antigravity.**  
 > **Platform:** HiSilicon Kirin 659 / Hi6250 (`ARM64` / `aarch64`)  
@@ -12,7 +12,7 @@
 
 Developing custom kernels and maintaining modern root architectures on Huawei HiSilicon hardware is notoriously hostile. Standard Android conventions (Qualcomm / MediaTek) fail on Kirin due to proprietary bootloader invariants, split partitions, non-standard memory allocators (`pmalloc`), and aggressive watchdog timers.
 
-This unified document is the **single authoritative master guide** for human systems engineers and AI coding assistants alike. It consolidates the complete hardware post-mortem, undocumented bug fixes, KernelSU-Next v3.4.2 implementation, emergency recovery runbooks, and strict operational invariants.
+This unified document is the **single authoritative master guide** for human systems engineers and AI coding assistants alike. It consolidates the complete hardware post-mortem, undocumented bug fixes, SukiSU Nova integration, emergency recovery runbooks, and strict operational invariants.
 
 ---
 
@@ -53,7 +53,7 @@ Because Huawei provides separate `recovery_ramdisk` and `erecovery_ramdisk` part
 Never attempt to flash a new kernel from inside TWRP terminal using `dd`:
 ```bash
 # ❌ FATAL! Corrupts bootloader state:
-dd if=Phenix_KSU.img of=/dev/block/platform/hi_mci.0/by-name/kernel
+dd if=Phenix_SukiSU-enforcing.img of=/dev/block/platform/hi_mci.0/by-name/kernel
 ```
 **Why it fails:**
 * Huawei's bootloader reads command structures from the **`misc` partition** (Bootloader Control Block / BCB).
@@ -71,76 +71,62 @@ adb reboot
 
 ---
 
-## 🧠 3. SELinux `pmalloc` & LSM Manual Hooking Architecture
+## 🧠 3. SELinux `pmalloc` & SukiSU LSM Hooking
 
-### 3.1 Why Upstream Generic KernelSU v3.4.0+ Panics on Kirin
-Upstream generic KernelSU relies on GKI tracepoints and dynamic kprobes. On Kirin 659 Linux 4.9:
+### 3.1 Why Generic GKI Root Hooks Panic on Kirin
+Generic GKI root implementations rely on GKI tracepoints and dynamic kprobes. On Kirin 659 Linux 4.9:
+
 1. **Zero GKI Tracepoints:** Linux 4.9 does not have Google GKI tracepoints (`android_rvh_arm64_serror`, etc.).
 2. **Kprobe Memory Corruption:** Huawei Kirin SELinux policy tables (`type_attr_map`) live in a proprietary pre-allocated memory pool called **`pmalloc(selinux_pool)`**.
-3. Generic upstream code that hooks `do_execveat_common` and uses standard `krealloc` or `kvfree` on these structures causes instant heap corruption:
+3. Generic code that hooks `do_execveat_common` and uses standard `krealloc` or `kvfree` on these structures causes instant heap corruption:
    ```text
    init: cannot execve('/vendor/bin/teecd'): Permission denied
    kernel BUG at mm/slab.c:... (or silent watchdog reset)
    ```
 
-### 3.2 The Ultra-Legacy LSM Manual Hooking Solution
-This kernel uses downstream **Ultra-Legacy LSM Hooking** (`CONFIG_KSU_MANUAL_HOOK=y`):
-* Directly intercepts `ops->bprm_set_creds` and `ops->file_permission` in the active LSM table.
-* Injects KernelSU rules **only after** second-stage init successfully loads `plat_sepolicy.cil`.
-* Adapts `ebitmap_init` in `drivers/kernelsu/core/sepolicy.c` to accept Huawei's required second parameter:
-  ```c
-  // Upstream KernelSU (Crashes on Huawei):
-  ebitmap_init(&db->type_attr_map[value - 1]);
+### 3.2 The SukiSU LSM Hooking Solution
+This kernel uses SukiSU Nova's non-GKI path with **LSM security hooks**:
 
-  // Huawei EMUI Fix:
-  ebitmap_init(&db->type_attr_map[value - 1], 0);
-  ```
+* `CONFIG_KSU_LSM_SECURITY_HOOKS=y`
+* Directly intercepts `ops->bprm_set_creds` and `ops->file_permission` in the active LSM table.
+* Injects SukiSU rules **only after** second-stage init successfully loads `plat_sepolicy.cil`.
+
+The Huawei 4.9 compatibility patch is applied by `scripts/integrate-sukisu.sh` to SukiSU's `kernel/selinux/sepolicy.c`:
+
+```c
+// Upstream SukiSU on a generic kernel:
+db->type_attr_map_array
+ebitmap_init(&db->type_attr_map[value - 1]);
+
+// Huawei 4.9 fix:
+db->type_attr_map
+ebitmap_init(&db->type_attr_map[value - 1], false);
+```
+
+The integration script also adds the `ksu_handle_execveat` call to `do_execveat_common` in `fs/exec.c`. Do **not** enable `CONFIG_KSU_KPROBES_HOOK` or `CONFIG_KSU_MANUAL_HOOK` on this tree.
 
 ---
 
-## 💎 4. KernelSU-Next v3.4.2 & UAPI 5 Implementation
+## 💎 4. SukiSU Nova Integration
 
-### 4.1 The UAPI 5 Handshake & Version Tag ioctl
-KernelSU-Next Manager `v3.4.2` introduces `managerUAPIVersion = 5`. If the kernel returns `kernelUAPIVersion < 5`, the Manager displays a red *"Kernel update required"* banner.
+### 4.1 Version Pairing
+The tested kernel reports **SukiSU Nova `30007`** (`v3.0.0-5a3ec414@builtin-new`). The matching manager is **SukiSU Nova `v3.0.0` (`com.sukisu.nova`)**.
 
-In this kernel tree:
-* **`drivers/kernelsu/include/uapi/supercall.h`:**
-  ```c
-  #define KERNEL_SU_UAPI_VERSION 5
-  #define EVENT_SERVICES 4
+SukiSU does not use the old KernelSU-Next UAPI 5 / ioctl 98/99 handshake. The old manager is not compatible; install the APK shipped in the full package. Kernel-side and manager versions are kept together in `scripts/sukisu.env`.
 
-  #define KSU_IOCTL_GET_HOOK_MODE _IOC(_IOC_READ, 'K', 98, sizeof(struct ksu_get_hook_mode_cmd))
-  #define KSU_IOCTL_GET_VERSION_TAG _IOC(_IOC_READ, 'K', 99, sizeof(struct ksu_get_version_tag_cmd))
-  ```
-* **`drivers/kernelsu/supercall/dispatch.c`:**
-  - Implements ioctl `98` (`KSU_IOCTL_GET_HOOK_MODE`): returns `"Manual"`.
-  - Implements ioctl `99` (`KSU_IOCTL_GET_VERSION_TAG`): returns `"v3.4.2"`.
+### 4.2 Manager Signature
+The SukiSU Nova manager signature expected by the kernel:
 
-This results in a 100% verified status card in the Manager app:
-* **Status:** `😊 Working`
-* **Badge:** `BUILT-IN (LEGACY)`
-* **Version:** `v3.4.2 (33355-5)`
-* **Hook mode:** `Manual`
+* **Size:** `0x35c`
+* **SHA256:** `947ae944f3de4ed4c21a7e4f7953ecf351bfa2b36239da37a34111ad29993eef`
 
-### 4.2 KernelSU Keystore Signature Matching
-In `drivers/kernelsu/manager/apk_sign.c`, upstream checks Weishu's official signature. KernelSU-Next uses its independent keystore:
-* **Size:** `0x3e6`
-* **SHA256:** `79e590113c4c4c0c222978e413a5faa801666957b1212a328e46c00c69821bf7`
-In `drivers/kernelsu/Makefile`:
-```makefile
-CFLAGS_ksu.o += -DKSU_VERSION=33355
-KSU_EXPECTED_SIZE := 0x3e6
-KSU_EXPECTED_HASH := 79e590113c4c4c0c222978e413a5faa801666957b1212a328e46c00c69821bf7
-```
+The integration script leaves SukiSU's own signing configuration intact; do not replace it with Weishu KernelSU or KernelSU-Next keys.
 
-### 4.3 Metamodules & OverlayFS Integration
-The kernel tree natively compiles with `CONFIG_OVERLAY_FS=y`. Installing **Hybrid Mount** replaces fragile Magisk Magic Mount (slow loop/bind mounts) with native kernel OverlayFS, guaranteeing seamless module mounting without bootloops.
+### 4.3 Metamodules & OverlayFS
+The kernel tree compiles with `CONFIG_OVERLAY_FS=y`. Installing **Hybrid Mount** replaces fragile Magisk Magic Mount (slow loop/bind mounts) with native kernel OverlayFS, allowing module mounting without bootloops.
 
-### 4.4 SusFS 1.5.5 Integration & System Call Bridge
-This kernel integrates **SusFS 1.5.5** alongside KernelSU-Next v3.4.2 to provide ring-0 kernel-level path and mount isolation:
-* **Syscall Hooking:** Leverages the manual syscall and VFS hook bridge (`ksu_susfs`) in Linux 4.9.
-* **Prctl Bridge (`0xDEADBEEF`):** Userland control and status checks query `prctl(0xDEADBEEF, ...)` which responds with magic signature `0x55534653` (`USFS`).
-* **Empirical Stability:** Verified under multi-threaded stress tests (20 concurrent root + prctl queries, 50 rapid hide/unhide iterations) with 0 slab memory leakage and 0 deadlocks.
+### 4.4 SUSFS Is Not Included
+This mainline deliberately does **not** integrate SUSFS. The earlier 1.5.5 backport required GKI-era VFS/UAPI behavior (`statx`, `mnt_id`, tracepoints) that Linux 4.9 does not provide, and the extra hooks added overhead. The defconfig keeps `# CONFIG_KSU_SUSFS is not set`; do not re-enable it without a separate port and hardware validation.
 
 ---
 
@@ -160,7 +146,7 @@ During exhaustive live profiling of running Kirin 659 hardware, four hidden flaw
 ### 5.2 Huawei OASES Anti-Root Inline Hooking Bloat (`drivers/oases/`)
 * **The Bug:** `CONFIG_OASES=y` was compiled into stock kernels.
 * **What it does:** OASES is Baidu/Huawei's dynamic kernel patching framework that places static PLTs in kernel text and injects inline hooks into system calls.
-* **The Conflict:** Running OASES alongside KernelSU creates race conditions where two ring-0 frameworks concurrently hook syscalls.
+* **The Conflict:** Running OASES alongside SukiSU creates race conditions where two ring-0 frameworks concurrently hook syscalls.
 * **The Fix:** Completely stripped `CONFIG_OASES`, `CONFIG_OASES_SIGNATURE_SUPPORT`, and `CONFIG_OASES_STATIC_PLTS`.
 
 ### 5.3 The eMMC Flash Wear Loop (`CONFIG_HUAWEI_BFM`)
@@ -218,8 +204,8 @@ While modern GKI kernels utilize `schedutil`, on Kirin 659 Linux 4.9.337 `schedu
 
 ## 💡 7. GSI Treble Superuser Routing (`su -> sh`)
 
-Phhusson-based Treble GSIs (Iceows, AndyCGYan, Lineage GSI) place PHH `su` at `/system/xbin/su`, while KernelSU's `sucompat` layer hooks `/system/bin/su`.
-In `drivers/kernelsu/feature/sucompat.c`, execution always branches to `no_ksud:`, routing `su` directly to `/system/bin/sh` with root credentials (`escape_with_root_profile`).
+Phhusson-based Treble GSIs (Iceows, AndyCGYan, Lineage GSI) place PHH `su` at `/system/xbin/su`, while SukiSU's `sucompat` layer hooks `/system/bin/su`.
+In `KernelSU/kernel/feature/sucompat.c`, execution always branches to `no_ksud:`, routing `su` directly to `/system/bin/sh` with root credentials (`escape_with_root_profile`).
 To ensure all third-party apps recognize root across any GSI:
 ```bash
 adb shell "su -c 'mount -o remount,rw / && ln -sf /system/bin/sh /system/bin/su'"
@@ -231,25 +217,26 @@ adb shell "su -c 'mount -o remount,rw / && ln -sf /system/bin/sh /system/bin/su'
 
 ### 8.1 Dual-Track Build Pipeline (Local Verification + Cloud CI)
 Following Axiom 21 (The Live-Test Mandate), code is compiled and tested locally on connected hardware before any remote push. Once verified, GitHub Actions (`.github/workflows/main.yml`) provides reproducible cloud releases:
-* Generates standalone Fastboot images (`Phenix_KSU-permissive.img`, `Phenix_KSU-v3.4.2-FullPackage.img`).
+* Generates standalone Fastboot images (`Phenix_SukiSU-enforcing-*.img`, `Phenix_SukiSU-permissive-*.img`, and a full package).
 * Generates TWRP / OrangeFox recovery flashable zips via **AnyKernel3** targeting `/dev/block/bootdevice/by-name/kernel`.
 * ARM GCC 8.3 toolchain auto-cached via `actions/cache@v6`.
-* `ccache` compiler caching reduces cloud build time to ~3 minutes.
+* `ccache` compiler caching reduces cloud build time; a cold build is around 12 minutes.
 * Assembles flashable permissive/enforcing boot images with exact Kirin offsets.
-* Bundles matching KernelSU-Next Manager APK and SHA256 checksums into GitHub Releases.
+* Bundles the matching SukiSU Nova manager APK and SHA256 checksums into GitHub Releases.
+
+The SukiSU version is pinned in `scripts/sukisu.env`; the workflow accepts a `sukisu_ref` override for test builds.
 
 ### 8.2 On-Device Boot Services & Diagnostic Tools
 Production boot scripts and empirical hardware verification tools are maintained in-tree:
 * **`tools/service.d/01_zram_bbr.sh`:** Initializes 2GB LZ4 ZRAM, enforces `bbr`, and locks `interactive` governor on `cpu0` and `cpu4`.
 * **`tools/service.d/02_wireless_adb.sh`:** Non-blocking persistent Wireless ADB (`5555`) after `sys.boot_completed=1`.
-* **`tools/diagnostics/verify_device.sh`:** Live ADB verification harness checking boot completion, `interactive` idle scaling, `bbr`, KernelSU root (`uid=0`), and zero `bfm_process_upp` / Wi-Fi printk spam in `dmesg`.
-* **`tools/diagnostics/test_susfs_real.c`:** Static ARM64 C harness verifying SusFS `v1.5.5` (`0xDEADBEEF` `prctl` bridge and `uname` spoofing).
+* **`tools/diagnostics/verify_device.sh`:** Live ADB verification harness checking boot completion, `interactive` idle scaling, `bbr`, SukiSU root (`uid=0`), and zero `bfm_process_upp` / Wi-Fi printk spam in `dmesg`.
 
 ### 8.3 Local Build Command Line (Optional)
 ```bash
-git clone https://github.com/qsardor/android_kernel_huawei_hi6250.git
+git clone https://github.com/FanshuoY/android_kernel_huawei_hi6250.git
 cd android_kernel_huawei_hi6250
-chmod +x build.sh
+chmod +x build.sh scripts/integrate-sukisu.sh
 ./build.sh
 ```
 **Exact Kirin 659 Memory Offsets:**
@@ -261,8 +248,8 @@ tools/mkbootimg --kernel out/arch/arm64/boot/Image.gz \
   --second_offset 0x00e88000 \
   --tags_offset 0x07988000 \
   --header_version 0 \
-  --cmdline "loglevel=4 coherent_pool=512K page_tracker=on slub_min_objects=12 unmovable_isolate1=2:192M,3:224M,4:256M printktimer=0xfff0a000,0x534,0x538 buildvariant=user androidboot.selinux=permissive" \
-  --output Phenix_KSU-permissive.img
+  --cmdline "loglevel=4 coherent_pool=512K page_tracker=on slub_min_objects=12 unmovable_isolate1=2:192M,3:224M,4:256M printktimer=0xfff0a000,0x534,0x538 buildvariant=user androidboot.selinux=enforcing" \
+  --output Phenix_SukiSU-enforcing.img
 ```
 
 ---
@@ -287,14 +274,15 @@ fastboot reboot
 
 ## 🤖 10. AI Agent & Automated Assistant Protocol (Hard Invariants)
 
-When assisting developers, compiling, or modifying this repository, AI coding assistants (Antigravity, Claude Code, Cursor, Copilot) **MUST strictly obey the following 6 laws**:
+When assisting developers, compiling, or modifying this repository, AI coding assistants (Antigravity, Claude Code, Cursor, Copilot) **MUST strictly obey the following laws**:
 
 1. **The Partition Mandate:** ALWAYS flash to partition `kernel` (`fastboot flash kernel <image.img>`). NEVER advise flashing to `boot`.
 2. **The Fastboot Mandate:** NEVER instruct users to flash via TWRP terminal `dd`. Doing so breaks the BCB and creates an eRecovery bootloop. Fastboot Mode is mandatory.
-3. **LSM Manual Hooking Invariant:** Kirin 659 lacks GKI tracepoints. Do NOT enable `CONFIG_KPROBES` for KernelSU or try to backport generic upstream GKI hooks. LSM manual hooks (`ops->bprm_set_creds`, `ops->file_permission`) are the ONLY safe mechanism.
+3. **SukiSU LSM Hook Invariant:** Kirin 659 lacks GKI tracepoints. Do NOT enable `CONFIG_KSU_KPROBES_HOOK` or `CONFIG_KSU_MANUAL_HOOK`. Keep `CONFIG_KSU_LSM_SECURITY_HOOKS=y` and the `sepolicy.c` / `fs/exec.c` compatibility patches applied by `scripts/integrate-sukisu.sh`.
 4. **The `pmalloc` Security Law:** SELinux tables reside in `pmalloc(selinux_pool)`. NEVER call `krealloc` or `kvfree` on security tables.
-5. **UAPI 5 & Version Tag ioctl Mandate:** Keep `KERNEL_SU_UAPI_VERSION 5` and ioctls `98` (`Manual`) and `99` (`v3.4.2`) intact in `supercall.h` and `dispatch.c` to prevent manager update warnings.
-6. **The Dual-Track & Anti-Premature-Push Mandate (Axioms 21-22):** NEVER push untested kernel code or configs directly to GitHub. Developers and AI assistants must compile locally (e.g. in WSL2), flash the resulting image directly to the physical Kirin 659 device via Fastboot (`fastboot flash kernel`), verify boot completion (`sys.boot_completed = 1`), test CPU frequency scaling and root concurrency, and only THEN commit and push to GitHub for cloud CI release packaging.
+5. **Version Pairing Mandate:** Keep the SukiSU kernel ref and manager APK version together in `scripts/sukisu.env`. Do not install a KernelSU-Next manager on this kernel.
+6. **SUSFS Prohibition:** Keep `CONFIG_KSU_SUSFS` unset. Do not re-enable the old SusFS backport in this mainline.
+7. **The Dual-Track & Anti-Premature-Push Mandate (Axioms 21-22):** NEVER push untested kernel code or configs directly to GitHub. Developers and AI assistants must compile locally (e.g. in WSL2), flash the resulting image directly to the physical Kirin 659 device via Fastboot (`fastboot flash kernel`), verify boot completion (`sys.boot_completed = 1`), test CPU frequency scaling and root access, and only THEN commit and push to GitHub for cloud CI release packaging.
 
 ---
 

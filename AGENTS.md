@@ -1,35 +1,63 @@
 # AGENTS.md — HiSilicon Kirin 659 (`hi6250`) Kernel Engineering Instructions
 
-> **Created by Antigravity & Q.S@RDOR**
-
-This repository builds **Linux 4.9.337-Phenix** with in-tree **KernelSU-Next v3.4.2 (`33355`, UAPI 5)** and **SusFS v1.5.5** for Huawei Kirin 659 (`hi6250`) devices.
+This repository builds **Linux 4.9.337-Phenix** with **SukiSU Nova** (non-GKI) for Huawei Kirin 659 (`hi6250`) devices. SUSFS is intentionally not included.
 
 ---
 
-## 1. Repository Map
+## 1. Repository map
 
 | Path | Purpose |
 | :--- | :--- |
-| `arch/arm64/configs/phenix_defconfig` | Canonical kernel configuration (`interactive` default, BBR default, BFM/OASES disabled, KSU + SusFS enabled). |
-| `drivers/kernelsu/` | In-tree KernelSU-Next v3.4.2 (`KERNEL_SU_UAPI_VERSION=5`, manual LSM hooks, ioctls 98 & 99). |
-| `fs/susfs.c` & `include/linux/susfs*.h` | SusFS v1.5.5 non-GKI Linux 4.9 backport (`prctl(0xDEADBEEF)` bridge). |
-| `drivers/connectivity/hisi/platform/pm/plat_pm_wlan.c` | Hi1102 Wi-Fi PM driver (wakelock `OAL_IO_PRINT` spam silenced at lines 752, 1174, 1442). |
-| `scripts/fetch-latest-wireguard.sh` | Fetches WireGuard compat source with automatic GitHub mirror fallback when `git.zx2c4.com` resets. |
-| `build.sh` | Reproducible local builder (`Image.gz`, `mkbootimg`, AnyKernel3 zip, Fastboot flashers). |
-| `tools/anykernel3/anykernel.sh` | AnyKernel3 configuration targeting `/dev/block/bootdevice/by-name/kernel`. |
-| `tools/flasher/` | `flash.sh` & `flash.bat` Fastboot flashers targeting `kernel` (never `boot`). |
-| `tools/service.d/` | Production `/data/adb/service.d/` boot scripts (`01_zram_bbr.sh`, `02_wireless_adb.sh`). |
-| `tools/diagnostics/` | Empirical verification tools (`verify_device.sh`, `test_susfs_real.c`). |
-| `POSTMORTEM.md` | Empirical post-mortem of all hardware traps, mistakes, and verified solutions. |
-| `docs/KIRIN659_SURVIVAL_GUIDE.md` | Full Kirin 659 architecture & recovery runbook. |
+| `arch/arm64/configs/phenix_defconfig` | Canonical kernel configuration: `interactive` governor, BBR, BFM/OASES disabled, SukiSU LSM hooks, SUSFS disabled. |
+| `scripts/integrate-sukisu.sh` | Fetches SukiSU at the configured ref, links it into `drivers/kernelsu`, applies the Huawei 4.9 SELinux and execve patches, and updates the defconfig. |
+| `scripts/sukisu.env` | SukiSU repository, ref, manager version, APK name, and download URL. This is the version control point. |
+| `KernelSU/` | Build-time checkout only. Ignored by Git; never commit it. |
+| `drivers/kernelsu` | Build-time symlink to `KernelSU/kernel`. Ignored by Git; never commit it. |
+| `build.sh` | Local builder: toolchain, SukiSU integration, kernel build, image packaging. |
+| `.github/workflows/main.yml` | Cloud build and release pipeline for `main`. |
+| `tools/anykernel3/anykernel.sh` | AnyKernel3 configuration targeting the `kernel` partition. |
+| `tools/flasher/` | Fastboot flashers for the `kernel` partition. |
+| `tools/service.d/` | On-device boot scripts (`01_zram_bbr.sh`, `02_wireless_adb.sh`). |
+| `tools/diagnostics/` | Hardware verification helpers. |
+| `POSTMORTEM.md` | Empirical record of hardware traps and fixes. |
+| `docs/KIRIN659_SURVIVAL_GUIDE.md` | Architecture and recovery runbook. |
+| `docs/UPDATING.md` | How to update the kernel upstream and SukiSU. |
+
+The repository intentionally does **not** carry either KernelSU-Next or SukiSU kernel source in the tracked tree. SukiSU is fetched by the integration script; this keeps the kernel tree small and makes version updates explicit.
 
 ---
 
-## 2. Hard Invariants (Non-Negotiable)
+## 2. Hard invariants
 
-1. **Partition Law:** Always flash to `kernel` (`fastboot flash kernel <img.img>`). NEVER flash to `boot` and NEVER `dd` from TWRP (breaks `misc` BCB and causes eRecovery loops).
-2. **SELinux `pmalloc` Law:** Kirin 659 allocates SELinux tables in `pmalloc(selinux_pool)`. NEVER enable `CONFIG_KSU_KPROBES_HOOK` or call `krealloc`/`kvfree` on SELinux policy structures. Keep `CONFIG_KSU_MANUAL_HOOK=y`.
-3. **CPU Governor Law:** Keep `CONFIG_CPU_FREQ_DEFAULT_GOV_INTERACTIVE=y`. `schedutil` triggers `SCHED_CPUFREQ_RT_DL` max-clock locking (1.71 GHz / 2.36 GHz) on Android 11+ Treble GSIs and drains the battery even on USB power.
-4. **Telemetry & Flash Wear Ban:** Keep `CONFIG_HUAWEI_BFM`, `CONFIG_HW_BFMR_HISI`, `CONFIG_USE_BOOTFAIL_RECOVERY_SOLUTION`, and `CONFIG_OASES` disabled, and keep Wi-Fi wakelock `OAL_IO_PRINT` silenced in `plat_pm_wlan.c`.
-5. **Dual-Track Live-Test Mandate:** Never push untested kernel or defconfig changes to `main`. Compile locally via `./build.sh`, flash via Fastboot to physical hardware, run `tools/diagnostics/verify_device.sh`, and only push after hardware verification passes.
-6. **Engine-First Scope:** Deliver a clean, bug-free kernel engine. Userspace tweaks belong in KernelSU modules or `/data/adb/service.d/`, not kernel bloat.
+1. **Partition law:** Always flash `kernel` (`fastboot flash kernel <img>`). Never flash `boot`, and never `dd` the kernel from TWRP. The `misc` BCB will trap the device in eRecovery/TWRP.
+2. **SELinux `pmalloc` law:** Kirin 659 allocates SELinux policy tables in `pmalloc(selinux_pool)`. Never enable `CONFIG_KSU_KPROBES_HOOK` and never call `krealloc`/`kvfree` on SELinux policy structures.
+3. **SukiSU hook law:** Use `CONFIG_KSU_LSM_SECURITY_HOOKS=y` and the existing LSM hooks. `CONFIG_KSU_MANUAL_HOOK` is not used by this tree. Keep the `sepolicy.c` compatibility patch (`type_attr_map`, `ebitmap_init(..., false)`) and the `fs/exec.c` `ksu_handle_execveat` hook.
+4. **SUSFS law:** Do not enable `CONFIG_KSU_SUSFS`. SUSFS is not supported in this mainline; enabling it requires a separate UAPI port and a new hardware validation cycle.
+5. **CPU governor law:** Keep `CONFIG_CPU_FREQ_DEFAULT_GOV_INTERACTIVE=y`. `schedutil` locks both clusters at maximum frequency on Android 11+ GSIs and destroys battery life.
+6. **Telemetry/flash-wear law:** Keep `CONFIG_HUAWEI_BFM`, `CONFIG_HW_BFMR_HISI`, `CONFIG_USE_BOOTFAIL_RECOVERY_SOLUTION`, and `CONFIG_OASES` disabled. Keep the Wi-Fi `OAL_IO_PRINT` lines silenced in `plat_pm_wlan.c`.
+7. **Dual-track test law:** Do not push untested kernel or defconfig changes to `main`. Build locally or in a branch workflow, flash via Fastboot, verify boot/root/SELinux on real hardware, then merge.
+8. **Engine-first scope:** Keep the kernel engine clean. Userspace tweaks belong in SukiSU modules or `/data/adb/service.d/`, not in the kernel.
+
+---
+
+## 3. Version and build rules
+
+- `scripts/sukisu.env` is the single source of truth for SukiSU:
+  - `SUKISU_REPO`
+  - `SUKISU_REF`
+  - `SUKISU_MANAGER_VERSION`
+  - `SUKISU_MANAGER_APK`
+  - `SUKISU_MANAGER_URL`
+- The manager APK and the kernel-side SukiSU version must be updated together.
+- The integration script is idempotent. It may be run repeatedly; it must not duplicate `drivers/Makefile` or `drivers/Kconfig` entries.
+- Never commit `KernelSU/`, `drivers/kernelsu` (the symlink), `out/`, `out_images/`, or downloaded APKs.
+- Build artifacts are delivered through GitHub Actions. Do not commit binaries.
+
+---
+
+## 4. Pull request / commit expectations
+
+- Keep changes scoped to the Kirin 659 kernel and its documentation.
+- Preserve the existing hardware patches unless the change explicitly targets them.
+- If you change SukiSU integration, update `docs/UPDATING.md` and `scripts/sukisu.env` in the same change.
+- A successful cloud compile is not hardware validation. State clearly which tests were actually run.

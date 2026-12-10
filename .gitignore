@@ -117,6 +117,12 @@ all.config
 *.kdev4
 KernelSU/
 out/
+out_images/
+dist/
+toolchain/
+release_package/
+anykernel3/
+/drivers/kernelsu
 
 KernelSU-Next/
 !.github/

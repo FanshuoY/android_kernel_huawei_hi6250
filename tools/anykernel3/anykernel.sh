@@ -1,9 +1,9 @@
 ### AnyKernel3 Ramdisk Mod Script
-## HiSilicon Kirin 659 (Hi6250) - Phenix KernelSU
+## HiSilicon Kirin 659 (Hi6250) - Phenix SukiSU
 ## Created by Antigravity & Q.S@RDOR
 
 properties() { '
-kernel.string=Phenix KernelSU-Next v3.4.2 (Huawei Kirin 659 / Hi6250)
+kernel.string=Phenix Kernel SukiSU Nova (Huawei Kirin 659 / Hi6250)
 do.devicecheck=1
 do.modules=0
 do.systemless=1
@@ -27,10 +27,8 @@ BLOCK=/dev/block/bootdevice/by-name/kernel;
 IS_SLOT_DEVICE=0;
 RAMDISK_COMPRESSION=none;
 PATCH_VBMETA_FLAG=auto;
-
 . tools/ak3-core.sh;
 
 # Kirin 659 kernel partition holds the kernel binary without ramdisk
 split_boot;
-
 flash_boot;

@@ -3,13 +3,13 @@
 > **Authored by Antigravity & Q.S@RDOR**  
 > **Platform:** HiSilicon Kirin 659 / Hi6250 (`aarch64`)  
 > **Target Devices:** Huawei P20 Lite (`ANE-LX1`/`ANE-L21`), Honor 9 Lite (`LLD`), Mate 10 Lite (`RNE`), Honor 7X (`BND`), P8 Lite 2017 (`PRA`), P10 Lite (`WAS`)  
-> **Target Kernel:** Linux 4.9.337-Phenix with in-tree KernelSU-Next v3.4.2 & SusFS 1.5.5
+> **Target Kernel:** Linux 4.9.337-Phenix with SukiSU Nova (non-GKI); SUSFS intentionally not included
 
 ---
 
 ## 📌 Introduction
 
-Building a modern custom kernel with kernel-level root (KernelSU-Next) and stealth capabilities (SusFS) on legacy HiSilicon Kirin 659 hardware is an exceptionally hostile engineering challenge. Standard Android assumptions—derived from Qualcomm Snapdragon or MediaTek Helio platforms—repeatedly fail on Kirin due to proprietary bootloader invariants, split partition schemas, non-standard memory allocators (`pmalloc`), and vendor-specific power management.
+Building a modern custom kernel with kernel-level root (SukiSU Nova) on legacy HiSilicon Kirin 659 hardware is an exceptionally hostile engineering challenge. Standard Android assumptions—derived from Qualcomm Snapdragon or MediaTek Helio platforms—repeatedly fail on Kirin due to proprietary bootloader invariants, split partition schemas, non-standard memory allocators (`pmalloc`), and vendor-specific power management.
 
 This document serves as the **definitive, empirical engineering post-mortem**. It records every critical error, mistake, dead-end, and hardware trap encountered during development, along with the precise root causes and verifiable solutions implemented.
 
@@ -21,15 +21,15 @@ This document serves as the **definitive, empirical engineering post-mortem**. I
 | :- | :--- | :--- | :--- | :--- |
 | **1** | **The Partition Layout Trap** | Bootloader / Fastboot | Soft-brick into eRecovery | Kirin splits kernel and ramdisk into separate eMMC partitions; flashing to `boot` corrupts partition header. |
 | **2** | **The TWRP & BCB Loop Trap** | Recovery / BCB | Permanent recovery bootloop | TWRP `dd` command does not clear the Bootloader Control Block in `misc` partition. |
-| **3** | **The SELinux `pmalloc` Trap** | Kernel Memory / LSM | Bootloop & Heap Corruption | Upstream GKI KernelSU calls `krealloc`/`kvfree` on Huawei's static `pmalloc` security pool. |
-| **4** | **Manager Update Required Warning** | Userspace UAPI / ioctl | Red UI error in Manager | KernelSU-Next v3.4.2 expects UAPI 5 and ioctls 98/99 for hook mode and version reporting. |
-| **5** | **SusFS 1.5.5 Linux 4.9 Backport** | VFS / Syscall Bridge | Compilation errors & Panics | Modern SusFS assumes GKI 5.10+ `statx`, `mnt_id`, and tracepoints absent in Linux 4.9. |
+| **3** | **The SELinux `pmalloc` Trap** | Kernel Memory / LSM | Bootloop & Heap Corruption | Generic GKI-style root hooks call `krealloc`/`kvfree` on Huawei's static `pmalloc` security pool. |
+| **4** | **SukiSU Manager Version Handshake** | Userspace / Manager | Manager reports unavailable or wrong version | Kernel-side SukiSU version and manager APK are from different projects or releases. |
+| **5** | **SUSFS 1.5.5 Removal** | VFS / Maintenance | Compile failures and overhead | Modern SusFS assumes GKI 5.10+ `statx`, `mnt_id`, and tracepoints absent in Linux 4.9; removed intentionally. |
 | **6** | **The Fatal `schedutil` Battery Drain** | CPUFreq / Power | 600–800 mA idle drain, phone hot | `schedutil` RT DL flag locks all 8 cores at 1.71 GHz & 2.36 GHz due to background Android 11 timers. |
 | **7** | **LCD Backlight Stay-Awake Drain** | Android Framework | 200–300 mA extra drain | Developer options `stay_on_while_plugged_in` kept display active during USB charging. |
 | **8** | **Huawei BFM Watchdog Spin** | Watchdog / Blackbox | 100% CPU lockup & flash wear | `rdr_bootcheck.c` spins infinitely waiting for EMUI stock daemons on clean AOSP GSIs. |
 | **9** | **Wi-Fi Wakelock Printk Storm** | Connectivity Driver | Standby sleep prevention | Debug `OAL_IO_PRINT` spam in `plat_pm_wlan.c` caused 140+ CPU wakeups in 3 minutes. |
 | **10** | **Huawei OASES Anti-Root Conflict** | Security / Ring-0 | Syscall deadlock & freeze | Huawei/Baidu dynamic kernel patching framework injected conflicting inline syscall hooks. |
-| **11** | **Treble GSI Root Path Mismatch** | Android Root Routing | Apps report "Not Rooted" | PHH GSIs place su at `/system/xbin/su`, while KernelSU intercepts `/system/bin/su`. |
+| **11** | **Treble GSI Root Path Mismatch** | Android Root Routing | Apps report "Not Rooted" | PHH GSIs place su at `/system/xbin/su`, while SukiSU's sucompat layer intercepts `/system/bin/su`. |
 | **12** | **Premature Cloud Push Trap** | Engineering Methodology | Regressions in remote tree | Relying on static compile or GitHub Actions CI without prior local on-device hardware verification. |
 | **13** | **WireGuard `zx2c4` Reset Trap** | Build / Network | `net/wireguard/Kconfig` missing | `git.zx2c4.com` resets TLS connections; build fails unless a GitHub mirror fallback is configured. |
 
@@ -44,7 +44,7 @@ This document serves as the **definitive, empirical engineering post-mortem**. I
 #### 🛑 The Error
 Following standard Qualcomm/MediaTek instructions:
 ```bash
-fastboot flash boot Phenix_KSU.img
+fastboot flash boot Phenix_SukiSU.img
 fastboot reboot
 ```
 The device soft-bricks immediately, vibrating once and rebooting into **Huawei eRecovery** with the message *"Type: System error"*.
@@ -60,7 +60,7 @@ Flashing an image to `boot` writes to an invalid or legacy offset, breaking the 
 #### ✅ The Fix
 Always flash strictly to the `kernel` partition:
 ```bash
-fastboot flash kernel Phenix_KSU-permissive.img
+fastboot flash kernel Phenix_SukiSU-enforcing.img
 fastboot reboot
 ```
 For AnyKernel3 recovery zips, configure `anykernel.sh` with:
@@ -107,88 +107,64 @@ The Huawei fastboot bootloader reads boot commands from the Bootloader Control B
 ### Incident 3: The SELinux `pmalloc` Trap & Heap Corruption
 
 #### 🛑 The Error
-Integrating generic upstream KernelSU-Next v3.4.0+ into Linux 4.9 source. The kernel builds without errors, but upon booting the device enters a bootloop. Serial/logcat outputs show:
+Integrating a generic GKI-style KernelSU/SukiSU module into Linux 4.9 source. The kernel may build without errors, but the device then enters a bootloop. Serial/logcat outputs show:
 ```text
 init: cannot execve('/vendor/bin/teecd'): Permission denied
 Kernel panic - not syncing: Attempted to kill init! exitcode=0x0000000b
 ```
 
 #### 🔍 Root Cause Analysis
-Upstream KernelSU designed for modern GKI kernels uses kprobes or dynamically modifies SELinux data structures (`type_attr_map`, `avtab`). On generic kernels, SELinux policy memory is allocated via standard kernel slab/vmalloc.
+Generic GKI root implementations use kprobes or dynamically modify SELinux data structures (`type_attr_map`, `avtab`). On generic kernels, SELinux policy memory is allocated via standard kernel slab/vmalloc.
+
 On **HiSilicon Kirin kernels**, Huawei engineers implemented a custom, contiguous physical memory pool called **`pmalloc(selinux_pool)`**:
 * Memory allocated by `pmalloc` cannot be resized via `krealloc()`.
 * Memory allocated by `pmalloc` cannot be freed via `kvfree()` or `kfree()`.
-Generic KernelSU hooks in `do_execveat_common` and SELinux modification functions attempted to execute `krealloc` and `kvfree` on pointers inside `selinux_pool`, instantly triggering memory management unit (MMU) faults, corrupted policy memory, and killing `init`.
+
+Generic hooks in `do_execveat_common` and SELinux modification functions attempted to execute `krealloc` and `kvfree` on pointers inside `selinux_pool`, triggering MMU faults, corrupting policy memory, and killing `init`.
 
 #### ✅ The Fix
-1. Abandon all GKI dynamic SELinux rewriting and kprobe hooks.
-2. Implement **in-tree manual LSM hooks** directly in `security/selinux/hooks.c`:
-   - Intercept credentials in `ops->bprm_set_creds`.
-   - Intercept file permissions in `ops->file_permission`.
-3. Read SELinux data structures without modifying `pmalloc` table addresses, completely preserving memory integrity.
+1. Use SukiSU Nova's non-GKI path, not GKI kprobes.
+2. Enable **LSM security hooks** (`CONFIG_KSU_LSM_SECURITY_HOOKS=y`) and keep the existing `bprm_set_creds` / `file_permission` hooks.
+3. Patch SukiSU's `kernel/selinux/sepolicy.c` for Huawei 4.9:
+   - `db->type_attr_map_array` → `db->type_attr_map`
+   - `ebitmap_init(&db->type_attr_map[value - 1]);` → `ebitmap_init(&db->type_attr_map[value - 1], false);`
+4. Add the `ksu_handle_execveat` call in `do_execveat_common` in `fs/exec.c`.
+5. Do **not** enable `CONFIG_KSU_KPROBES_HOOK` or `CONFIG_KSU_MANUAL_HOOK`.
 
 ---
 
-### Incident 4: The KernelSU-Next Manager "Kernel Update Required" Warning
+### Incident 4: SukiSU Nova Manager Version Handshake
 
 #### 🛑 The Error
-After successfully compiling KernelSU and booting into Android 11, opening the official KernelSU-Next Manager app displays:
-- A red warning card: *"Kernel update required (Kernel UAPI: 4, Manager UAPI: 5)"*.
-- Root status marked with yellow or hook mode as *"Unknown"*.
+After booting Android 11, the manager shows a version/capability warning, root as unavailable, or a hook mode of "Unknown".
 
 #### 🔍 Root Cause Analysis
-KernelSU-Next Manager v3.4.2 introduced `managerUAPIVersion = 5` and two custom ioctl calls to query kernel state:
-- ioctl `98` (`KSU_IOCTL_GET_HOOK_MODE`): Expected to return string `"Manual"` for legacy non-kprobes kernels.
-- ioctl `99` (`KSU_IOCTL_GET_VERSION_TAG`): Expected to return string `"v3.4.2"`.
-Because the kernel only answered standard Weishu KernelSU ioctls (UAPI 4), the Manager assumed the kernel was outdated. Furthermore, upstream checks Weishu's official APK signing key, while KernelSU-Next uses an independent keystore.
+The old KernelSU-Next manager and the SukiSU Nova manager are different applications with different package names, signing keys, and kernel-side version reporting. A kernel built from one project will not handshake correctly with the other project's manager. The earlier KernelSU-Next UAPI 5 / ioctl 98/99 workaround is no longer part of this tree.
 
 #### ✅ The Fix
-1. Update `drivers/kernelsu/include/uapi/supercall.h`:
-   ```c
-   #define KERNEL_SU_UAPI_VERSION 5
-   #define EVENT_SERVICES 4
-
-   #define KSU_IOCTL_GET_HOOK_MODE _IOC(_IOC_READ, 'K', 98, sizeof(struct ksu_get_hook_mode_cmd))
-   #define KSU_IOCTL_GET_VERSION_TAG _IOC(_IOC_READ, 'K', 99, sizeof(struct ksu_get_version_tag_cmd))
-   ```
-2. Implement handlers in `drivers/kernelsu/supercall/dispatch.c`:
-   - Return `"Manual"` for ioctl 98.
-   - Return `"v3.4.2"` for ioctl 99.
-3. Configure KernelSU-Next keystore in `drivers/kernelsu/Makefile`:
-   ```makefile
-   CFLAGS_ksu.o += -DKSU_VERSION=33355
-   KSU_EXPECTED_SIZE := 0x3e6
-   KSU_EXPECTED_HASH := 79e590113c4c4c0c222978e413a5faa801666957b1212a328e46c00c69821bf7
-   ```
-Manager card immediately turns green: **`😊 Working` | `BUILT-IN (LEGACY)` | `v3.4.2 (33355-5)` | `Hook mode: Manual`**.
+1. Install the manager APK shipped in the full package: **SukiSU Nova `v3.0.0` (`com.sukisu.nova`)**.
+2. The tested kernel reports SukiSU Nova `30007` (`v3.0.0-5a3ec414@builtin-new`).
+3. Keep `SUKISU_REF` and the manager APK version together in `scripts/sukisu.env`. Do not mix a new SukiSU kernel with an old manager.
+4. If the manager reports a version mismatch, check the compile log for `SukiSU-Nova version` and compare it with the APK release.
 
 ---
 
-### Incident 5: SusFS 1.5.5 Integration on Linux 4.9
+### Incident 5: SUSFS 1.5.5 Was Removed
 
 #### 🛑 The Error
-Attempting to apply upstream SusFS 1.5.5 GKI patches to Linux 4.9 results in compile failures:
+The earlier tree attempted to backport SusFS 1.5.5 to Linux 4.9. The GKI-oriented patches produced compile failures and required a large set of VFS hook changes:
 ```text
 fs/stat.c: error: unknown field 'mnt_id' specified in initializer
 fs/namespace.c: error: implicit declaration of function 'vfs_statx'
 ```
 
 #### 🔍 Root Cause Analysis
-Modern SusFS was architected for Linux 5.10+ / 6.1+ GKI kernels, relying heavily on:
-* `statx` system calls and mount identifiers (`mnt_id`).
-* Modern mount namespace isolation hooks.
-* GKI tracepoint hooking mechanisms.
-Linux 4.9 lacks these kernel abstractions entirely.
+Modern SusFS assumes Linux 5.10+/6.1+ GKI abstractions: `statx`, mount IDs, modern namespace hooks, and tracepoints. Linux 4.9 does not provide those interfaces. The backport also added measurable overhead and a second compatibility surface around SELinux and VFS.
 
-#### ✅ The Fix
-1. Adapt SusFS 1.5.5 specifically for Linux 4.9 structures:
-   - Hook into `fs/dcache.c`, `fs/open.c`, and `fs/proc/base.c` via manual inline checks.
-   - Route path hiding through the `ksu_susfs` manual bridge.
-2. Implement the `prctl(0xDEADBEEF, ...)` userspace communication bridge.
-3. Verify stability via empirical multi-threaded test harness (`test_susfs_real.c`):
-   - 20 concurrent threads calling `prctl(0xDEADBEEF)`.
-   - Verified magic response: `0x55534653` (`USFS`).
-   - Verified 0 slab memory leakage (stable at 138,300 kB) and zero deadlocks.
+#### ✅ Decision
+SUSFS is **not included** in this mainline. The kernel builds with `# CONFIG_KSU_SUSFS is not set`, and the old SusFS source is not part of the active build. This keeps the kernel smaller and avoids a performance cost that is not justified on a Kirin 659 device.
+
+If SUSFS is ever required, treat it as a separate feature branch with its own UAPI port and a full hardware validation cycle. Do not silently re-enable it in `phenix_defconfig`.
 
 ---
 
@@ -305,7 +281,7 @@ Random kernel deadlocks and hard crashes when running root applications.
 
 #### 🔍 Root Cause Analysis
 Stock Huawei kernels include **OASES** (Open Adaptive Security Engine by Baidu/Huawei, `CONFIG_OASES=y`). OASES places static PLTs (Procedure Linkage Tables) in the kernel text and dynamically hooks system calls.
-When KernelSU was installed, both frameworks concurrently attempted to hook syscall dispatch paths (`sys_call_table` and LSM pointers), causing fatal race conditions and kernel panics.
+When SukiSU was installed, both frameworks concurrently attempted to hook syscall dispatch paths (`sys_call_table` and LSM pointers), causing fatal race conditions and kernel panics.
 
 #### ✅ The Fix
 Completely removed OASES from the kernel configuration:
@@ -320,12 +296,12 @@ Completely removed OASES from the kernel configuration:
 ### Incident 11: Treble GSI Superuser Routing (`/system/xbin/su` vs `/system/bin/su`)
 
 #### 🛑 The Error
-Apps requesting root access on Phhusson-based Treble GSIs reported *"Device not rooted"* or *"Binary not found"*, despite KernelSU reporting `Working`.
+Apps requesting root access on Phhusson-based Treble GSIs reported *"Device not rooted"* or *"Binary not found"*, despite the SukiSU manager reporting `Working`.
 
 #### 🔍 Root Cause Analysis
 * Phhusson Treble GSIs look for the superuser binary at **`/system/xbin/su`**.
-* KernelSU's `sucompat` layer hooks **`/system/bin/su`**.
-In `drivers/kernelsu/feature/sucompat.c`, KernelSU routes su invocations directly to `/system/bin/sh` with root credentials (`escape_with_root_profile`). Because `/system/xbin/su` was missing or pointed to a dummy stub, third-party apps never triggered the KernelSU hook.
+* SukiSU's `sucompat` layer hooks **`/system/bin/su`**.
+In `KernelSU/kernel/feature/sucompat.c`, SukiSU routes su invocations directly to `/system/bin/sh` with root credentials (`escape_with_root_profile`). Because `/system/xbin/su` was missing or pointed to a dummy stub, third-party apps never triggered the SukiSU hook.
 
 #### ✅ The Fix
 Create a symlink bridging the paths across any GSI:
@@ -352,8 +328,8 @@ The **Dual-Track Build Mandate** is now an invariant engineering law:
 1. **Track 1 (Local In-Place Verification):** Compile locally (e.g. in WSL2). Flash directly to connected physical hardware via Fastboot (`fastboot flash kernel`). Verify:
    - Clean boot completion (`sys.boot_completed = 1`).
    - CPU idle frequencies (480 MHz / 1402 MHz).
-   - KernelSU Manager status (`Working` with UAPI 5).
-   - SusFS `prctl` response.
+   - SukiSU manager status (`Working`, kernel version `30007`).
+   - SELinux mode matches the flashed image (`enforcing` or `permissive`).
 2. **Track 2 (Cloud Release):** Only after multi-vector live tests pass on the real device, commit and push to GitHub (`origin/main`). GitHub Actions CI then builds release packages and AnyKernel3 flashable zips with reproducible integrity.
 
 ---
@@ -379,7 +355,7 @@ Updated `scripts/fetch-latest-wireguard.sh` to automatically fall back to the of
 
 1. **Kirin is not Qualcomm:** Never treat Kirin 659 like generic GKI or Snapdragon. Fastboot flashes to `kernel`, memory uses `pmalloc`, and PowerHAL demands `interactive`.
 2. **Zero Guessing:** Verify every parameter via hardware sysfs telemetry (`/sys/class/power_supply/`, `/sys/devices/system/cpu/`) rather than speculative assumption.
-3. **Engine-First Philosophy:** Deliver a pure, robust, ultra-stable kernel engine. Leave userspace customizations, banking app bypasses, and module management to the userland KernelSU ecosystem.
+3. **Engine-First Philosophy:** Deliver a pure, robust, ultra-stable kernel engine. Leave userspace customizations, banking-app workarounds, and module management to the SukiSU ecosystem.
 
 ---
 
